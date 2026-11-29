@@ -1,0 +1,11 @@
+{
+  "name": "turn-meter",
+  "version": "0.1.0",
+  "description": "Adds a band above the prompt with the turn number, output speed, estimated turn and session cost, and context window use.",
+  "author": { "name": "muhaideennausar" },
+  "homepage": "https://github.com/muhaideennausar/turn-meter",
+  "repository": "https://github.com/muhaideennausar/turn-meter",
+  "license": "MIT",
+  "keywords": ["status", "cost", "context", "speed", "band"],
+  "types": "./types/index.d.ts"
+}

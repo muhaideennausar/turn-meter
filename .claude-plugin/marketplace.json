@@ -1,0 +1,6 @@
+{
+  "name": "turn-meter",
+  "description": "A Claude Code band that shows the turn number, output speed, estimated cost and context window use.",
+  "owner": { "name": "muhaideennausar" },
+  "plugins": [{ "name": "turn-meter", "source": "./" }]
+}
