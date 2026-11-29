@@ -8,7 +8,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-d97757?style=flat-square"></a>
   <img alt="Plugin for Claude Code" src="https://img.shields.io/badge/Claude%20Code-plugin-8c7b72?style=flat-square">
-  <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-bfaea5?style=flat-square">
+  <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-6e5d55?style=flat-square">
   <img alt="No network calls" src="https://img.shields.io/badge/network%20calls-none-8c7b72?style=flat-square">
 </p>
 
