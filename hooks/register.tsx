@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Color, Register, RenderChildren } from 'claude-code'
+import type { Color, EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { Meter } from '../types'
 
@@ -17,6 +17,60 @@ const meter = atom({ plugin: 'turn-meter', key: 'meter' } as const, EMPTY, {
   shape: 'meter-3',
 })
 const isHidden = atom({ plugin: 'turn-meter', key: 'isHidden' } as const, false)
+
+/** What the meter keeps for a conversation, so a reopened chat picks it up. */
+const savedKey = (startedAt: number) => `session:${startedAt}`
+const RECENT = 'recent'
+/** How many conversations' meters are kept; the oldest go first. */
+const KEEP = 200
+
+type Usage = Awaited<ReturnType<EngineInterface['session']['usage']>>
+
+/** The session's cost so far: what this run counted plus what earlier runs did. */
+function sessionCost(usage: Usage, m: Meter): number | null {
+  return usage.cost ? usage.cost.usd + (m.usdBefore ?? 0) : null
+}
+
+/** A stored meter, or null for anything that is not one. */
+function asMeter(v: unknown): Meter | null {
+  if (typeof v !== 'object' || v === null) return null
+  const m = v as Partial<Meter>
+  if (typeof m.turn !== 'number' || !Array.isArray(m.speeds)) return null
+  return { ...EMPTY, ...m, speeds: m.speeds.filter(x => typeof x === 'number') }
+}
+
+/**
+ * The meter of a conversation opened again: what was saved for it, with the
+ * turn count read from its transcript (which also covers chats from before
+ * the mod), and the cost of earlier runs carried as `usdBefore`.
+ */
+async function restore($: EngineInterface, usage: Usage): Promise<Meter> {
+  const saved = asMeter(await $.store.get(savedKey(usage.startedAt)))
+  const prompts = await $.session.turns()
+  const m: Meter = saved ? { ...saved, startedAt: usage.startedAt } : { ...EMPTY, startedAt: usage.startedAt }
+  // Claude Code counts the cost of this run's requests; keep what came before.
+  const earlier = saved?.sessionUsd ?? null
+  const now = usage.cost?.usd ?? 0
+
+  return {
+    ...m,
+    turn: Math.max(m.turn, prompts),
+    usdBefore: earlier !== null && earlier > now ? earlier - now : 0,
+  }
+}
+
+/** Saves the meter under its conversation, keeping the newest {@link KEEP}. */
+async function save($: EngineInterface): Promise<void> {
+  const m = await read($, meter)
+  if (m.startedAt === undefined) return
+  const key = savedKey(m.startedAt)
+  await $.store.set(key, m)
+
+  const recent = await $.store.get(RECENT)
+  const keys = [...(Array.isArray(recent) ? recent.filter((k): k is string => typeof k === 'string' && k !== key) : []), key]
+  for (const old of keys.splice(0, Math.max(0, keys.length - KEEP))) await $.store.delete(old)
+  await $.store.set(RECENT, keys)
+}
 
 export function usd(value: number | null): string {
   if (value === null) return '$0.00'
@@ -46,16 +100,16 @@ export const register: Register = on => {
       description: 'Show or hide the turn meter band',
     })
 
+    // A hot reload keeps the session's own values. A reopened chat (--resume,
+    // --continue) starts with none, so it gets back what was saved for it.
     const usage = await $.session.usage()
-    await update($, meter, m => {
-      const f = fresh(m, usage.startedAt)
-
-      return {
-        ...f,
-        sessionUsd: usage.cost?.usd ?? f.sessionUsd,
-        contextPct: usage.context.percent ?? f.contextPct,
-      }
-    })
+    const current = await read($, meter)
+    const base = current.startedAt === usage.startedAt ? current : await restore($, usage)
+    await update($, meter, () => ({
+      ...base,
+      sessionUsd: sessionCost(usage, base) ?? base.sessionUsd,
+      contextPct: usage.context.percent ?? base.contextPct,
+    }))
 
     return started
   })
@@ -69,6 +123,7 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
 
+    // The turn number moves the moment the prompt lands, before anything else.
     const usage = await $.session.usage()
     turnStartUsd = usage.cost?.usd ?? null
     outTokens = 0
@@ -76,23 +131,39 @@ export const register: Register = on => {
     await update($, meter, m => {
       const f = fresh(m, usage.startedAt)
 
-      return { ...f, turn: f.turn + 1 }
+      return {
+        ...f,
+        turn: f.turn + 1,
+        contextPct: usage.context.percent ?? f.contextPct,
+      }
     })
 
     return next(e)
   })
 
-  // Times each model response from its first streamed piece to its end.
+  // Times each model response from its first streamed piece to its end, and
+  // shows the speed live while it streams: an estimate from the text so far,
+  // corrected by the API's own count when the response ends.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) return yield* next(e)
 
     const stream = next(e)
     let firstAt: number | null = null
+    let chars = 0
+    let shownAt = 0
     for await (const chunk of stream) {
-      if (firstAt === null && chunk.kind !== 'engine') {
-        firstAt = await $.clock.now()
-      }
       yield chunk
+      if (chunk.kind === 'engine') continue
+
+      const now = await $.clock.now()
+      if (firstAt === null) firstAt = now
+      chars += streamedChars(chunk)
+      if (now - shownAt >= LIVE_MS) {
+        shownAt = now
+        const ms = streamMs + (now - firstAt)
+        const rate = ms > 0 ? (outTokens + chars / CHARS_PER_TOKEN) / (ms / 1000) : null
+        if (rate !== null) await update($, meter, m => ({ ...m, tokPerSec: rate }))
+      }
     }
     const result = await stream.result
 
@@ -100,6 +171,14 @@ export const register: Register = on => {
       outTokens += result.usage.output_tokens
       streamMs += (await $.clock.now()) - firstAt
     }
+
+    // Each response grows the context: show it now, not at the turn's end.
+    const usage = await $.session.usage()
+    await update($, meter, m => ({
+      ...m,
+      tokPerSec: streamMs > 0 ? outTokens / (streamMs / 1000) : m.tokPerSec,
+      contextPct: usage.context.percent ?? m.contextPct,
+    }))
 
     return result
   })
@@ -109,9 +188,10 @@ export const register: Register = on => {
     if (e.agentId !== undefined) return done
 
     const usage = await $.session.usage()
-    const sessionUsd = usage.cost?.usd ?? null
+    const before = await read($, meter)
+    const sessionUsd = sessionCost(usage, before)
     const turnUsd =
-      sessionUsd !== null && turnStartUsd !== null ? sessionUsd - turnStartUsd : null
+      usage.cost && turnStartUsd !== null ? usage.cost.usd - turnStartUsd : null
     const tokPerSec = streamMs > 0 ? outTokens / (streamMs / 1000) : null
 
     await update($, meter, m => ({
@@ -122,6 +202,7 @@ export const register: Register = on => {
       speeds: tokPerSec === null ? m.speeds : [...m.speeds, tokPerSec].slice(-SPARK_POINTS),
       contextPct: usage.context.percent ?? m.contextPct,
     }))
+    await save($)
 
     return done
   })
@@ -134,25 +215,43 @@ export const register: Register = on => {
     }
 
     const ui = $.ui.resolve(e)
-    const { Box, Button, Text } = ui
-    const Svg = 'Svg' in ui ? ui.Svg : null
+    const { Box, Text } = ui
+    // The terminal's Claude theme can disagree with the terminal's own
+    // background (a light theme on a dark window), so there the band leans on
+    // the terminal's default ink and on mid-tones that read on either. Its
+    // marks are glyphs: an Svg there draws as blank cells.
+    const term = e.surface === 'terminal'
+    const Svg = !term && 'Svg' in ui ? ui.Svg : null
+    const tier = term ? tierFor(e.props.bodyColumns) : 'full'
 
     const pct = m.contextPct
     const ctxLevel: Level = pct === null ? 'ok' : pct >= 95 ? 'bad' : pct >= 80 ? 'warn' : 'ok'
     const ctxFrac = clamp01((pct ?? 0) / 100)
 
-    const text = (s: string, color: Color = 'text', weight: Weight = 'semibold') => (
-      <Text tabular weight={weight} color={color} wrap="truncate-end">
+    // A value; on the terminal with no color, so it takes the terminal's own.
+    const text = (s: string, color?: Color, weight: Weight = 'semibold') => (
+      <Text tabular weight={weight} {...(color ? { color } : term ? {} : { color: 'text' })} wrap="truncate-end">
         {s}
       </Text>
     )
+    const label = (s: string) => <Text color={TERM.muted}>{s}</Text>
     // Drawn marks are SVGs; the terminal, which has none, gets glyphs.
-    const rule = () =>
-      Svg ? <Svg source={DIVIDER_SVG} alt="separator" width={2} height={16} /> : <Text color="inactive">│</Text>
+    const rule = (k: string) =>
+      Svg ? (
+        <Svg key={k} source={DIVIDER_SVG} alt="separator" width={2} height={16} />
+      ) : (
+        <Text key={k} color={TERM.muted}>
+          │
+        </Text>
+      )
     const slash = () =>
-      Svg ? <Svg source={SLASH_SVG} alt="of" width={8} height={14} /> : <Text color="inactive">/</Text>
+      Svg ? (
+        <Svg source={SLASH_SVG} alt="of" width={8} height={14} />
+      ) : (
+        <Text color={TERM.muted}>{tier === 'compact' ? '/' : ' / '}</Text>
+      )
     const icon = (source: string, glyph: string, alt: string) =>
-      Svg ? <Svg source={source} alt={alt} width={16} height={16} /> : <Text color="inactive">{glyph}</Text>
+      Svg ? <Svg source={source} alt={alt} width={16} height={16} /> : <Text color={TERM.accent}>{glyph}</Text>
 
     // A block is a hover group: the pointer on it reveals its hint at the right
     // end of the band. A floating card would be cut off by the one-row band.
@@ -163,7 +262,7 @@ export const register: Register = on => {
     )
     const hint = (id: TipId) => (
       <Box key={`hint-${id}`} display="none" flexShrink={0} hover={{ scope: `tip-${id}`, display: 'flex' }}>
-        <Text color="inactive" italic wrap="truncate-end">
+        <Text color={term ? TERM.muted : 'inactive'} italic wrap="truncate-end">
           {TIPS[id]}
         </Text>
       </Box>
@@ -171,64 +270,74 @@ export const register: Register = on => {
 
     // The trend line only means something once there are two turns to compare.
     const spark =
-      m.speeds.length < 2
+      m.speeds.length < 2 || tier === 'compact'
         ? null
         : Svg ? (
             <Svg source={sparkSvg(m.speeds)} alt="Output speed of recent turns" width={32} height={12} />
           ) : (
-            <Text color={GLYPH_COLOR.ok}>{sparkText(m.speeds)}</Text>
+            <Text color={TERM.accent}>{sparkText(m.speeds)}</Text>
           )
 
-    // The context line has a fixed width, so the band keeps the same shape at
-    // any window size.
-    const line = Svg ? (
-      <Svg
-        source={lineSvg(ctxFrac, ctxLevel)}
-        alt={`Context window ${Math.round(ctxFrac * 100)}% full`}
-        width={LINE_PX}
-        height={8}
-      />
-    ) : (
-      <Text>
-        <Text color={GLYPH_COLOR[ctxLevel]}>{'━'.repeat(lineCells(ctxFrac))}</Text>
-        <Text color="inactive">{'─'.repeat(LINE_CELLS - lineCells(ctxFrac))}</Text>
-      </Text>
-    )
+    // The context line has a fixed width per layout, so the band keeps its
+    // shape as the numbers change.
+    const cells = tier === 'full' ? LINE_CELLS : LINE_CELLS / 2
+    const line =
+      tier === 'compact' ? null : Svg ? (
+        <Svg
+          source={lineSvg(ctxFrac, ctxLevel)}
+          alt={`Context window ${Math.round(ctxFrac * 100)}% full`}
+          width={LINE_PX}
+          height={8}
+        />
+      ) : (
+        <Text>
+          <Text color={TERM[ctxLevel]}>{'━'.repeat(lineCells(ctxFrac, cells))}</Text>
+          <Text color={TERM.muted}>{'─'.repeat(cells - lineCells(ctxFrac, cells))}</Text>
+        </Text>
+      )
+    const ctxColor: Color | undefined = term ? (ctxLevel === 'ok' ? undefined : TERM[ctxLevel]) : TEXT_COLOR[ctxLevel]
+    const words = term && tier === 'full'
 
     // The order follows a turn: which turn, how fast it wrote, what it cost,
     // and how full that left the context.
     return (
-      <Box flexDirection="row" alignItems="center" gap="md" paddingX="sm">
-        {block('turn', icon(ICON_TURN, '↻', TIPS.turn), text(String(m.turn)))}
-        {rule()}
+      <Box
+        flexDirection="row"
+        alignItems="center"
+        gap={tier === 'compact' ? 'sm' : 'md'}
+        paddingX="sm"
+        borderStyle="round"
+        borderColor={term ? TERM.accent : 'promptBorder'}
+        {...(term ? { width: e.props.bodyColumns } : {})}
+      >
+        {block('turn', icon(ICON_TURN, '↻', TIPS.turn), words ? label('turn') : null, text(String(m.turn)))}
+        {rule('r1')}
         {block(
           'speed',
-          icon(ICON_SPEED, '⚡︎', TIPS.speed),
-          text(`${Math.round(m.tokPerSec ?? 0)} tok/s`),
+          icon(ICON_SPEED, '↯', TIPS.speed),
+          text(`${Math.round(m.tokPerSec ?? 0)} ${tier === 'compact' ? 't/s' : 'tok/s'}`),
           spark,
         )}
-        {rule()}
+        {rule('r2')}
         {block(
           'cost',
-          icon(ICON_COST, '$', TIPS.cost),
+          term ? (words ? label('cost') : null) : icon(ICON_COST, '$', TIPS.cost),
           text(usd(m.turnUsd)),
           slash(),
-          text(usd(m.sessionUsd), 'text', 'regular'),
+          text(usd(m.sessionUsd), undefined, 'regular'),
         )}
-        {rule()}
+        {rule('r3')}
         {block(
           'context',
           icon(ICON_CONTEXT, '≡', TIPS.context),
+          words ? label('ctx') : null,
           line,
-          text(`${Math.round(pct ?? 0)}%`, TEXT_COLOR[ctxLevel]),
+          text(`${Math.round(pct ?? 0)}%`, ctxColor),
         )}
-        {/* Free space sits here, so the hints and the ✕ stay at the right end. */}
+        {/* Free space sits here, so the hints stay at the right end. Claude Code
+            draws its own [-] beside the band to fold it; /meter hides it. */}
         <Box flexGrow={1} flexShrink={1} />
-        {hint('turn')}
-        {hint('speed')}
-        {hint('cost')}
-        {hint('context')}
-        <Button key="hide" label="✕" plain dimColor onPress={() => update($, isHidden, () => true)} />
+        {tier === 'compact' ? null : [hint('turn'), hint('speed'), hint('cost'), hint('context')]}
       </Box>
     )
   })
@@ -247,13 +356,36 @@ type Level = 'ok' | 'warn' | 'bad'
 type Weight = 'regular' | 'medium' | 'semibold'
 
 const SPARK_POINTS = 12
+/** How often the live speed redraws while a response streams. */
+const LIVE_MS = 250
+/** A rough count for the live estimate; the API's own count replaces it. */
+const CHARS_PER_TOKEN = 4
+
+/** Characters a streamed piece adds to the output: text, thinking, tool arguments. */
+function streamedChars(chunk: { kind: string } & Partial<Record<'text' | 'json', unknown>>): number {
+  const piece = chunk.kind === 'input' ? chunk.json : chunk.kind === 'text' || chunk.kind === 'thinking' ? chunk.text : ''
+  return typeof piece === 'string' ? piece.length : 0
+}
 const LINE_CELLS = 16
 const LINE_PX = 140
 const TEXT_COLOR = { ok: 'text', warn: 'warning', bad: 'error' } as const
-const GLYPH_COLOR = { ok: 'claude', warn: 'warning', bad: 'error' } as const
+
+/** Which terminal layout fits: words and gauges, gauges, or the numbers alone. */
+export type Tier = 'full' | 'short' | 'compact'
+export const tierFor = (columns: number): Tier => (columns >= 100 ? 'full' : columns >= 76 ? 'short' : 'compact')
+
+// Terminal colors chosen to read on a black and a white background alike, so
+// the band survives a Claude theme that does not match the window.
+export const TERM = {
+  accent: '#d97757',
+  muted: '#8a8a8a',
+  ok: '#d97757',
+  warn: '#e0a030',
+  bad: '#e5534b',
+} as const
 
 const clamp01 = (x: number) => Math.max(0, Math.min(1, x))
-const lineCells = (frac: number) => Math.round(clamp01(frac) * LINE_CELLS)
+const lineCells = (frac: number, cells: number = LINE_CELLS) => Math.round(clamp01(frac) * cells)
 
 // "Clay": a terracotta accent on a warm cream track, in a light and a dark
 // version. An SVG cannot read the app's theme keys, but on the desktop it is

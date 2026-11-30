@@ -12,6 +12,8 @@ export type Meter = {
   contextPct: number | null
   /** Output speed of the last few main turns, oldest first, for the sparkline. */
   speeds: number[]
+  /** What earlier runs of a reopened chat cost, added to this run's figure. */
+  usdBefore?: number
   /** When the session these figures count from began (`$.session.usage().startedAt`). */
   startedAt?: number
 }
